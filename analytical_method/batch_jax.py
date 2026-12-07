@@ -10,11 +10,11 @@ clip to [0, 1]) and the same EPSP read-out as model.epsp_ratio, in float64.
    x' = x(1/4 - x^2), so u = x^2 is logistic and a gap of length t (in units of tau_ind) is solved exactly:
    u = u0 e^{t/2} / (1 + 4 u0 (e^{t/2} - 1)), sign(x) kept. The numpy code takes explicit steps of h = dt/tau_ind
    ~ 3.6e-6 there; the difference is O(h) and far below the pass marks. On the G3_8 data 1-3 % of samples are kept.
-2. Lane packing. Each synapse becomes a sequence of (gap, effcai, h) events plus one tail event (the gap to the
-   end of the trace), padded to a multiple of C. Synapses are packed back to back into K lanes (longest first,
-   least-filled lane), so the scan length is about the longest synapse, not the sum. The scan runs over chunks of
-   C events; inside a chunk the synapse is fixed, so its thresholds are gathered once and the C steps fuse into one
-   kernel. At a synapse's first chunk rho is reset to its rho0, at its last chunk rho is written out.
+2. Lane packing. Each synapse becomes runs of kept samples; each run is cut into chunks of C events, the gap before
+   the run is applied once at its first chunk and the tail gap after the synapse's last chunk, so the C steps inside
+   a chunk are plain explicit steps. Synapses are packed back to back into K lanes (longest first, least-filled
+   lane), so the scan length is about the longest synapse, not the sum. Inside a chunk the synapse is fixed, so its
+   thresholds are gathered once. At a synapse's first chunk rho is reset to its rho0, at its last it is written out.
 3. Population. Every array op carries a leading population axis P (the vmap is written out as broadcasting).
 4. EPSP. Linear superposition of binarised rho (>= 0.5) over the per-pair basis, as model.epsp_from_basis, done as
    a (P, N) @ (N, records) product; a pair whose basis raises in numpy (missing file, all-zero config, or a
@@ -88,13 +88,30 @@ class Data:
         self.rec = rec
         self.kept_frac = kept / total
         self.is_apical = np.zeros(self.N, bool) if apical is None else np.isin(self.syn, np.fromiter(apical, np.int64))
-        self._pack(seqs, lanes_factor)
+        self.seqs = seqs
+        self.pack(C, lanes_factor)
         self._epsp()
 
     # ---- lane packing ----------------------------------------------------------------------------
-    def _pack(self, seqs, lanes_factor):
-        C = self.C
-        nch = np.array([-(-len(s[0]) // C) for s in seqs])         # chunks per synapse
+    def pack(self, C, lanes_factor=1.0):
+        """Chunks of C events. Every run of consecutive kept samples starts a new chunk, so the cubic-only gap
+        before a run is applied once at the chunk start (Gpre); the tail gap of a synapse is applied after its
+        last chunk (Gpost). Inside a chunk only plain steps remain. Padding events: e = -inf, h = 0 (no-ops)."""
+        self.C = C
+        chunks = []                                   # per synapse: list of (gpre, e[C], h[C]) and its tail gap
+        for g, e, h in self.seqs:
+            g, e, h = g[:-1], e[:-1], h[:-1]          # drop the tail pseudo-event; tail = self.seqs[s][0][-1]
+            starts = np.flatnonzero(np.r_[True, g[1:] > 0]) if len(g) else np.array([], int)
+            cs = []
+            for r, a in enumerate(starts):
+                b = starts[r + 1] if r + 1 < len(starts) else len(g)
+                for c0 in range(a, b, C):
+                    c1 = min(c0 + C, b)
+                    cs.append((g[a] if c0 == a else 0.0, e[c0:c1], h[c0:c1]))
+            if not cs:
+                cs.append((0.0, e[:0], h[:0]))
+            chunks.append(cs)
+        nch = np.array([len(c) for c in chunks])
         cap = int(nch.max())
         K = max(1, int(np.ceil(nch.sum() / cap * lanes_factor)))
         heap = [(0, l) for l in range(K)]; lanes = [[] for _ in range(K)]
@@ -102,22 +119,20 @@ class Data:
             f, l = heapq.heappop(heap); lanes[l].append(s); heapq.heappush(heap, (f + nch[s], l))
         L = max(f for f, _ in heap)
         N = self.N
-        E = np.full((L, K, C), -np.inf, np.float32)
-        G = np.zeros((L, K, C)); H = np.zeros((L, K, C))
+        E = np.full((L, K, C), -np.inf, np.float32); H = np.zeros((L, K, C))
+        GP = np.zeros((L, K)); GQ = np.zeros((L, K))
         SID = np.full((L, K), N, np.int32); ST = np.zeros((L, K), bool); EN = np.zeros((L, K), bool)
         for l, ss in enumerate(lanes):
-            c0 = 0
+            c = 0
             for s in ss:
-                g, e, h = seqs[s]; m = len(g); c = nch[s]
-                Eb = np.full(c * C, -np.inf, np.float32); Eb[:m] = e
-                Gb = np.zeros(c * C); Gb[:m] = g
-                Hb = np.zeros(c * C); Hb[:m] = h
-                E[c0:c0 + c, l] = Eb.reshape(c, C); G[c0:c0 + c, l] = Gb.reshape(c, C); H[c0:c0 + c, l] = Hb.reshape(c, C)
-                SID[c0:c0 + c, l] = s; ST[c0, l] = True; EN[c0 + c - 1, l] = True
-                c0 += c
-        self.lanes = dict(E=E, G=G, H=H, SID=SID, ST=ST, EN=EN)
+                ST[c, l] = True
+                for gp_, e_, h_ in chunks[s]:
+                    GP[c, l] = gp_; E[c, l, :len(e_)] = e_; H[c, l, :len(h_)] = h_; SID[c, l] = s; c += 1
+                EN[c - 1, l] = True; GQ[c - 1, l] = self.seqs[s][0][-1]
+        self.lanes = dict(E=E, H=H, GP=GP, GQ=GQ, SID=SID, ST=ST, EN=EN)
         self.K, self.L = K, L
-        self.events = int(sum(len(s[0]) for s in seqs))
+        self.events = int(sum(len(s[0]) - 1 for s in self.seqs))
+        self.fill = self.events / (K * L * C)
 
     # ---- EPSP read-out (model.epsp_ratio, linear in the binarised rho) ----------------------------
     def _epsp(self):
@@ -159,17 +174,22 @@ class Data:
 
 
 class Evaluator:
-    """Device side: one jitted call per population. Needs jax (GPU if present, else CPU)."""
+    """Device side: one jitted call per population. Needs jax (GPU if present, else CPU).
+    dtype: float64 (default, the numpy arithmetic) or float32 for rho and the step (the trace is float32 anyway)."""
 
-    def __init__(self, data, unroll=1):
+    def __init__(self, data, unroll=1, dtype="float64"):
         os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
         import jax, jax.numpy as jnp
         jax.config.update("jax_enable_x64", True)
         self.jax, self.jnp = jax, jnp
         d = data; N = d.N; C = d.C
+        ft = jnp.float64 if dtype == "float64" else jnp.float32
+        self.ft = ft
         lz = {k: jnp.asarray(v) for k, v in d.lanes.items()}
+        lz["H"] = lz["H"].astype(ft); lz["GP"] = lz["GP"].astype(ft); lz["GQ"] = lz["GQ"].astype(ft)
+        if ft == jnp.float64: lz["E"] = lz["E"].astype(ft)      # compare in float64 as numpy does
         ep = {k: jnp.asarray(v) for k, v in d.ep.items()}
-        rho0 = jnp.asarray(np.append(d.rho0, 0.0))
+        rho0 = jnp.asarray(np.append(d.rho0, 0.0)).astype(ft)
         thr = RHO_BINARY_THRESHOLD
 
         def flow(rho, g):
@@ -180,30 +200,31 @@ class Evaluator:
 
         def rho_final(td, tp, gd, gp):
             P = td.shape[0]
-            inf = jnp.full((P, 1), jnp.inf)
-            td = jnp.concatenate([td, inf], 1); tp = jnp.concatenate([tp, inf], 1)
-            gd = gd[:, None]; gp = gp[:, None]
+            inf = jnp.full((P, 1), jnp.inf, ft)
+            td = jnp.concatenate([td.astype(ft), inf], 1); tp = jnp.concatenate([tp.astype(ft), inf], 1)
+            gd = gd.astype(ft)[:, None]; gp = gp.astype(ft)[:, None]
 
             def body(carry, x):
                 rho, out = carry
-                e, g, h, sid, st, en = x
+                e, h, gpre, gpost, sid, st, en = x
                 tdc = td[:, sid]; tpc = tp[:, sid]
                 rho = jnp.where(st[None, :], rho0[sid][None, :], rho)
+                rho = flow(rho, gpre[None, :])
                 for i in range(C):
-                    rho = flow(rho, g[None, :, i])
-                    ei = e[None, :, i].astype(jnp.float64)
-                    dep = (ei > tdc).astype(jnp.float64); pot = (ei > tpc).astype(jnp.float64)
+                    ei = e[None, :, i]
+                    dep = (ei > tdc).astype(ft); pot = (ei > tpc).astype(ft)
                     rho = rho + h[None, :, i] * (-rho * (1 - rho) * (0.5 - rho)
                                                  + pot * gp * (1 - rho)
                                                  - dep * (1 - pot) * gd * rho)
                     rho = jnp.clip(rho, 0.0, 1.0)
+                rho = flow(rho, gpost[None, :])
                 out = out.at[:, jnp.where(en, sid, N)].set(rho)
                 return (rho, out), None
 
-            init = (jnp.zeros((P, d.K)), jnp.zeros((P, N + 1)))
-            (_, out), _ = jax.lax.scan(body, init, (lz["E"], lz["G"], lz["H"], lz["SID"], lz["ST"], lz["EN"]),
+            init = (jnp.zeros((P, d.K), ft), jnp.zeros((P, N + 1), ft))
+            (_, out), _ = jax.lax.scan(body, init, (lz["E"], lz["H"], lz["GP"], lz["GQ"], lz["SID"], lz["ST"], lz["EN"]),
                                        unroll=unroll)
-            return out[:, :N]
+            return out[:, :N].astype(jnp.float64)
 
         def evaluate(td, tp, gd, gp):
             rho = rho_final(td, tp, gd, gp)

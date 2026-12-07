@@ -83,7 +83,13 @@ def main():
     ap.add_argument("--ref-syn", default="", help="fit.py --dump-eval _syn.npz to compare final rho per synapse")
     ap.add_argument("--chunk", type=int, default=32, help="events per scan step (C)")
     ap.add_argument("--unroll", type=int, default=1)
+    ap.add_argument("--dtype", default="float64", choices=["float64", "float32"], help="rho / step arithmetic on the device")
+    ap.add_argument("--pop", type=int, default=0, help="DE population size exactly (Latin hypercube init); 0 = popsize*n_params")
     ap.add_argument("--bench", type=int, default=0, help="time N population calls of size popsize*n_params")
+    ap.add_argument("--bench-grid", default="", help="chunk:unroll:dtype,... each timed at every --bench-pops size")
+    ap.add_argument("--bench-pops", default="96,160,960")
+    ap.add_argument("--save-ref", default="", help="with --check: write points, numpy errors and numpy rho here")
+    ap.add_argument("--refcheck", action="append", default=[], help="npz from --save-ref: compare this evaluator with it")
     args = ap.parse_args()
     if args.untie_apical and (args.cpre_only or not args.apical_syns):
         raise SystemExit("--untie-apical needs --apical-syns and excludes --cpre-only")
@@ -106,10 +112,10 @@ def main():
     t0 = time.time()
     d = Data(bs, a_lo=args.a_lo, a_hi=args.a_hi, cpre_only=args.cpre_only, C=args.chunk, apical=apical)
     print(f"load+compress {time.time()-t0:.1f} s: {d.N} synapses, {len(d.rec)} records, kept {100*d.kept_frac:.2f} % of samples, "
-          f"{d.events} events in {d.K} lanes x {d.L} chunks x {d.C} (fill {d.events/(d.K*d.L*d.C):.2f})", flush=True)
+          f"{d.events} events in {d.K} lanes x {d.L} chunks x {d.C} (fill {d.fill:.2f})", flush=True)
     for p in d.protos:
         print(f"protocol {p['id']:9s} {p['proto']:12s} target {p['tgt']:.4f} +- {p['sem']:.4f}  {p['n_rec']} rec  src={p['extracted']}")
-    ev = Evaluator(d, unroll=args.unroll)
+    ev = Evaluator(d, unroll=args.unroll, dtype=args.dtype)
     cfg = dict(fit_gamma=args.fit_gamma, cpre_only=args.cpre_only, untie=args.untie_apical)
     obj = Objective(d, ev, cfg)
 
@@ -127,6 +133,10 @@ def main():
 
     if args.check:
         check(args, d, obj, bs, pmap, ids, x0, e0[0], p0[0], rho0[0], lo, hi, cfg)
+    for f in args.refcheck:
+        refcheck(f, obj, f"chunk {args.chunk} unroll {args.unroll} {args.dtype}")
+    if args.bench_grid:
+        bench_grid(args, d, cfg, lo, hi)
     if args.bench:
         S = args.popsize * len(lo)
         X = lo + np.random.default_rng(0).random((S, len(lo))) * (hi - lo)
@@ -136,18 +146,20 @@ def main():
         dt = (time.time() - t0) / args.bench
         print(f"BENCH population {S}: {dt:.3f} s per call (device {obj.t_dev/args.bench:.3f}, host {obj.t_host/args.bench:.3f})"
               f" -> 81 calls (80 gens + init) {81*dt:.1f} s", flush=True)
-    if args.eval_only or args.check or (args.bench and not args.de):
+    if args.eval_only or args.check or ((args.bench or args.bench_grid or args.refcheck) and not args.de):
         return
     if not args.de:
         raise SystemExit("only --de is implemented here")
 
     from scipy.optimize import differential_evolution
     de_init = {}
-    if seeds:
+    if seeds or args.pop:
         from scipy.stats import qmc
-        S = max(args.popsize * len(lo), len(seeds))
+        S = max(args.pop or args.popsize * len(lo), len(seeds))
         pop = lo + qmc.LatinHypercube(d=len(lo), seed=args.seed).random(S) * (hi - lo)
-        pop[:len(seeds)] = np.array(seeds); de_init = {"init": pop}
+        if seeds: pop[:len(seeds)] = np.array(seeds)
+        de_init = {"init": pop}
+        print(f"DE population {S}", flush=True)
     obj.t_dev = obj.t_host = 0.0; obj.calls = 0
     t0 = time.time()
     r = differential_evolution(obj, list(zip(lo, hi)), maxiter=args.maxiter, popsize=args.popsize, polish=False,
@@ -175,8 +187,58 @@ def main():
         print(f"\n  params -> {args.save_json}")
 
 
+def _np_point(x):
+    """numpy reference at one point (fork-shared fit._BS): (objective as fit.objective_proto, final rho per synapse)."""
+    c = F._CFG
+    a, gd, gp = F.unpack(x, c["fit_gamma"], c["cpre_only"], c["untie"])
+    err, rhos = 0.0, []
+    for p in F._BS:
+        b = p["batch"]; td, tp = b.thetas(a)
+        rho = b.rho_full(td, tp, gd, gp); rhos.append(rho)
+        summ, _ = b.curve(rho); m = dict(zip(summ.dt, summ["mean"]))
+        err += p.get("w", 1.0) * ((m[p["dt"]] - p["tgt"]) / p["sem"]) ** 2
+    return err, np.concatenate(rhos)
+
+
+def compare(tag, e_ref, rho_ref, e_new, rho_new):
+    rel = np.abs(e_new - e_ref) / np.abs(e_ref)
+    dif = np.abs(rho_new - rho_ref).max(1)
+    flips = ((rho_new >= 0.5) != (rho_ref >= 0.5)).sum(1)
+    for i in range(len(e_ref)):
+        print(f"{tag} {i:2d} numpy {e_ref[i]:.6f} jax {e_new[i]:.6f} rel {rel[i]:.2e} rho maxdiff {dif[i]:.2e} flips {flips[i]}")
+    print(f"{tag} SUMMARY points {len(e_ref)}: max rel err {rel.max():.2e} (n>1% {(rel > 0.01).sum()}), "
+          f"max rho diff {dif.max():.2e}, max flips {flips.max()} of {rho_ref.shape[1]}", flush=True)
+
+
+def refcheck(path, obj, label):
+    z = np.load(path)
+    e, _, rho = obj.full(z["P"])
+    compare(f"REFCHECK[{os.path.basename(path)} | {label}]", z["e_np"], z["rho_np"], e, rho)
+
+
+def bench_grid(args, d, cfg, lo, hi):
+    """Time one population call for every (chunk, unroll, dtype) and population size; refcheck each config."""
+    from batch_jax import Evaluator
+    pops = [int(v) for v in args.bench_pops.split(",")]
+    rng = np.random.default_rng(0)
+    for spec in args.bench_grid.split(","):
+        C, U, dt = spec.split(":"); C = int(C); U = int(U)
+        t0 = time.time(); d.pack(C); tp_ = time.time() - t0
+        ev = Evaluator(d, unroll=U, dtype=dt); obj = Objective(d, ev, cfg)
+        print(f"GRID chunk {C} unroll {U} {dt}: {d.K} lanes x {d.L} chunks, fill {d.fill:.2f}, pack {tp_:.1f} s", flush=True)
+        for f in args.refcheck:
+            refcheck(f, obj, f"chunk {C} unroll {U} {dt}")
+        for S in pops:
+            X = lo + rng.random((S, len(lo))) * (hi - lo)
+            t0 = time.time(); obj.full(X); tc = time.time() - t0
+            n = max(2, args.bench); t0 = time.time()
+            for _ in range(n): obj.full(X)
+            dt1 = (time.time() - t0) / n
+            print(f"GRID chunk {C} unroll {U} {dt} pop {S}: {dt1:.3f} s per call (first {tc:.1f} s) -> 81 calls {81*dt1:.1f} s", flush=True)
+
+
 def check(args, d, obj, bs, pmap, ids, x0, e_new, p_new, rho_new, lo, hi, cfg):
-    """numpy fit.objective_proto at x0 and at n_random feasible points; per-synapse rho against --ref-syn."""
+    """numpy fit.py at x0 and at n_random feasible points (error and final rho per synapse); rho against --ref-syn."""
     print("\n=== check against numpy ===", flush=True)
     if args.ref_syn:
         z = np.load(args.ref_syn); ref = []
@@ -187,7 +249,7 @@ def check(args, d, obj, bs, pmap, ids, x0, e_new, p_new, rho_new, lo, hi, cfg):
         print(f"CHECK rho vs {args.ref_syn}: max |diff| {diff.max():.6f}  mean {diff.mean():.2e}  "
               f"side-of-0.5 flips {flips} / {d.N}", flush=True)
     rng = np.random.default_rng(12345); pts = []; tried = 0
-    while len(pts) < args.n_random and tried < 200000:
+    while len(pts) < args.n_random and tried < 2000000:
         X = lo + rng.random((1000, len(lo))) * (hi - lo); tried += 1000
         A, gd, gp = to_A(X, cfg["fit_gamma"], cfg["cpre_only"], cfg["untie"])
         td, tp = d.thetas(A)
@@ -195,28 +257,30 @@ def check(args, d, obj, bs, pmap, ids, x0, e_new, p_new, rho_new, lo, hi, cfg):
         pts += [X[i] for i in okm[: args.n_random - len(pts)]]
     print(f"random: {len(pts)} feasible points out of {tried} drawn (the rest return the same rule penalty in both)", flush=True)
     P = np.array([x0] + pts)
-    e_j, p_j, _ = obj.full(P)
-    # numpy reference, exactly as fit.py --targets builds it
+    e_j, p_j, rho_j = obj.full(P)
     F._CFG.update(cfg); F._CFG["verbose"] = False
     F._BS[:] = F.build_proto_batches(ids, pmap, False, 1, None)
     if args.untie_apical:
         apical = F.load_apical_ids(args.apical_syns)
         for p in F._BS: p["batch"].is_apical = np.isin(p["batch"].syn, np.fromiter(apical, np.int64))
+        print(f"apical: {sum(int(p['batch'].is_apical.sum()) for p in F._BS)} of {sum(p['batch'].N for p in F._BS)} synapses "
+              f"(jax side {int(d.is_apical.sum())})", flush=True)
     F._POOL["peak"] = F.PooledBatch(F._BS).peak
     import multiprocessing as mp
     mp.set_start_method("fork", force=True)
     t0 = time.time()
     with mp.Pool(args.check_workers) as pool:
-        e_np = np.array(pool.map(F.objective_proto, list(P)))
+        res = pool.map(_np_point, list(P))
+    e_np = np.array([r[0] for r in res]); rho_np = np.array([r[1] for r in res])
     print(f"numpy: {len(P)} evaluations in {time.time()-t0:.1f} s on {args.check_workers} workers")
+    print(f"CHECK x0 err fit.objective_proto {F.objective_proto(x0)!r}  numpy rho path {e_np[0]!r}  jax {e_j[0]!r}")
     pr_np = F.proto_predictions(x0)
-    print(f"CHECK x0 err numpy {e_np[0]!r}  jax {e_j[0]!r}  diff {e_j[0]-e_np[0]:+.5f}")
     for p, v in zip(d.protos, p_j[0]):
         print(f"CHECK x0 pred {p['id']} numpy {pr_np[p['id']]!r} jax {v!r} diff {v-pr_np[p['id']]:+.5f}")
-    rel = np.abs(e_j[1:] - e_np[1:]) / np.abs(e_np[1:])
-    for i in range(1, len(P)):
-        print(f"CHECK rand {i:2d} x {np.array2string(P[i], precision=3)} numpy {e_np[i]:.4f} jax {e_j[i]:.4f} rel {rel[i-1]:.2e}")
-    print(f"CHECK random: max rel err diff {rel.max():.2e}  n>1% {(rel > 0.01).sum()} / {len(rel)}", flush=True)
+    compare("CHECK", e_np, rho_np, e_j, rho_j)
+    if args.save_ref:
+        np.savez_compressed(args.save_ref, P=P, e_np=e_np, rho_np=rho_np, argv=np.array(os.sys.argv))
+        print(f"reference -> {args.save_ref}")
 
 
 if __name__ == "__main__":
