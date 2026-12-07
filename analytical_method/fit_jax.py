@@ -135,8 +135,6 @@ def main():
         check(args, d, obj, bs, pmap, ids, x0, e0[0], p0[0], rho0[0], lo, hi, cfg)
     for f in args.refcheck:
         refcheck(f, obj, f"chunk {args.chunk} unroll {args.unroll} {args.dtype}")
-    if args.bench_grid:
-        bench_grid(args, d, cfg, lo, hi)
     if args.bench:
         S = args.popsize * len(lo)
         X = lo + np.random.default_rng(0).random((S, len(lo))) * (hi - lo)
@@ -146,6 +144,8 @@ def main():
         dt = (time.time() - t0) / args.bench
         print(f"BENCH population {S}: {dt:.3f} s per call (device {obj.t_dev/args.bench:.3f}, host {obj.t_host/args.bench:.3f})"
               f" -> 81 calls (80 gens + init) {81*dt:.1f} s", flush=True)
+    if args.bench_grid:        # repacks d: the objects above are not used after this
+        bench_grid(args, d, cfg, lo, hi)
     if args.eval_only or args.check or ((args.bench or args.bench_grid or args.refcheck) and not args.de):
         return
     if not args.de:

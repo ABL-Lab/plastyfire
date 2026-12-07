@@ -182,7 +182,7 @@ class Evaluator:
         import jax, jax.numpy as jnp
         jax.config.update("jax_enable_x64", True)
         self.jax, self.jnp = jax, jnp
-        d = data; N = d.N; C = d.C
+        d = data; N = d.N; C = d.C; K = d.K     # fixed at build time: Data.pack may repack later
         ft = jnp.float64 if dtype == "float64" else jnp.float32
         self.ft = ft
         lz = {k: jnp.asarray(v) for k, v in d.lanes.items()}
@@ -221,7 +221,7 @@ class Evaluator:
                 out = out.at[:, jnp.where(en, sid, N)].set(rho)
                 return (rho, out), None
 
-            init = (jnp.zeros((P, d.K), ft), jnp.zeros((P, N + 1), ft))
+            init = (jnp.zeros((P, K), ft), jnp.zeros((P, N + 1), ft))
             (_, out), _ = jax.lax.scan(body, init, (lz["E"], lz["H"], lz["GP"], lz["GQ"], lz["SID"], lz["ST"], lz["EN"]),
                                        unroll=unroll)
             return out[:, :N].astype(jnp.float64)
